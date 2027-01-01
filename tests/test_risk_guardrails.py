@@ -108,5 +108,81 @@ class TestRiskGuardrailEngineHarsh(unittest.TestCase):
         self.assertFalse(self.guardrails.is_circuit_breaker_active)
         self.assertTrue(self.guardrails.validate_transaction(current_balance_sol=10.0, trade_amount_sol=0.1))
 
+    def test_reject_negative_slippage(self):
+        """Must reject negative slippage bps to prevent phantom output."""
+        with self.assertRaises(SlippageViolation):
+            self.guardrails.validate_transaction(
+                current_balance_sol=10.0, trade_amount_sol=1.0, expected_slippage_bps=-1
+            )
+
+    def test_reject_non_finite_amounts(self):
+        """Must reject NaN and infinity for trade amount, balance, and fee."""
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(RiskViolation):
+                self.guardrails.validate_transaction(current_balance_sol=10.0, trade_amount_sol=bad)
+            with self.assertRaises(RiskViolation):
+                self.guardrails.validate_transaction(current_balance_sol=bad, trade_amount_sol=1.0)
+            with self.assertRaises(RiskViolation):
+                self.guardrails.validate_transaction(
+                    current_balance_sol=10.0, trade_amount_sol=1.0, estimated_fee_sol=bad
+                )
+
+    def test_reserve_floor_includes_estimated_fee(self):
+        """Reserve floor check must account for estimated transaction fees."""
+        # Leaves exactly 1.0 before fee, 0.99999 after fee -> must FAIL
+        with self.assertRaises(ReserveFloorViolation):
+            self.guardrails.validate_transaction(
+                current_balance_sol=3.0, trade_amount_sol=2.0, estimated_fee_sol=0.00001
+            )
+        # Leaves exactly 1.0 after fee -> must PASS
+        self.assertTrue(self.guardrails.validate_transaction(
+            current_balance_sol=3.00001, trade_amount_sol=2.0, estimated_fee_sol=0.00001
+        ))
+
+    def test_non_sol_debit_separated_from_notional(self):
+        """Notional checks single-trade/volume while sol_debit checks reserve floor."""
+        # 4.0 SOL notional fits <= 5.0 cap, and only 0.00001 fee leaves SOL >= 1.0 reserve
+        self.assertTrue(self.guardrails.validate_transaction(
+            current_balance_sol=1.01,
+            trade_amount_sol=4.0,
+            sol_debit_amount=0.0,
+            estimated_fee_sol=0.00001,
+        ))
+        # Notional 5.01 still fails single-trade limit even with zero SOL debit
+        with self.assertRaises(SingleTradeLimitExceeded):
+            self.guardrails.validate_transaction(
+                current_balance_sol=10.0,
+                trade_amount_sol=5.01,
+                sol_debit_amount=0.0,
+                estimated_fee_sol=0.00001,
+            )
+
+    def test_record_executed_trade_rejects_invalid_values(self):
+        """Rolling volume ledger must reject zero, negative, NaN, inf, and bool values."""
+        for bad in (0.0, -2.0, float("nan"), float("inf"), True, False):
+            with self.assertRaises(RiskViolation):
+                self.guardrails.record_executed_trade(bad)
+        self.assertEqual(self.guardrails.get_rolling_24h_volume(), 0.0)
+
+    def test_reject_boolean_numeric_inputs(self):
+        """Booleans must not be accepted as numeric amounts, balances, fees, or slippage."""
+        for bad in (True, False):
+            with self.assertRaises(RiskViolation):
+                self.guardrails.validate_transaction(current_balance_sol=10.0, trade_amount_sol=bad)
+            with self.assertRaises(RiskViolation):
+                self.guardrails.validate_transaction(current_balance_sol=bad, trade_amount_sol=1.0)
+            with self.assertRaises(RiskViolation):
+                self.guardrails.validate_transaction(
+                    current_balance_sol=10.0, trade_amount_sol=1.0, estimated_fee_sol=bad
+                )
+            with self.assertRaises(RiskViolation):
+                self.guardrails.validate_transaction(
+                    current_balance_sol=10.0, trade_amount_sol=1.0, sol_debit_amount=bad
+                )
+            with self.assertRaises(SlippageViolation):
+                self.guardrails.validate_transaction(
+                    current_balance_sol=10.0, trade_amount_sol=1.0, expected_slippage_bps=bad
+                )
+
 if __name__ == "__main__":
     unittest.main()
