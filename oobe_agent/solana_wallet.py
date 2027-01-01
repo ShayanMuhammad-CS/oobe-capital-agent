@@ -1,9 +1,10 @@
 import json
 import hashlib
+import math
 import time
 import urllib.request
 from typing import Dict, Any, Optional, List
-from .risk_guardrails import RiskGuardrailEngine
+from .risk_guardrails import RiskGuardrailEngine, RiskViolation
 
 class SolanaWalletManager:
     """
@@ -11,6 +12,15 @@ class SolanaWalletManager:
     Provides keypair management, balance queries, live RPC connectivity,
     transaction simulation, and Jupiter swap routing integrated with hard risk guardrails.
     """
+
+    # Mock rate table used consistently for both guardrail valuation and swap execution
+    TOKEN_PRICES_USD: Dict[str, float] = {
+        "SOL": 180.0,
+        "USDC": 1.0,
+        "BONK": 0.00003,
+    }
+    TRANSFER_FEE_SOL: float = 0.000005
+    SWAP_FEE_SOL: float = 0.00001
 
     def __init__(
         self,
@@ -113,14 +123,15 @@ class SolanaWalletManager:
         Simulates execution to test validity, compute estimated compute units & fees.
         """
         current_sol = self.get_balance("SOL")
+        estimated_fee_sol = self.TRANSFER_FEE_SOL
         # Validate against guardrails in dry-run mode
         self.guardrails.validate_transaction(
             current_balance_sol=current_sol,
             trade_amount_sol=amount_sol,
-            destination_address=destination
+            destination_address=destination,
+            estimated_fee_sol=estimated_fee_sol
         )
-        
-        estimated_fee_sol = 0.000005
+
         compute_units = 145000 if transaction_type == "SWAP" else 45000
         
         return {
@@ -140,16 +151,26 @@ class SolanaWalletManager:
         Executes an audited SOL transfer with strict pre-flight guardrail enforcement.
         """
         current_sol = self.get_balance("SOL")
+        fee = self.TRANSFER_FEE_SOL
         # Hard invariant gate
         self.guardrails.validate_transaction(
             current_balance_sol=current_sol,
             trade_amount_sol=amount_sol,
-            destination_address=destination_address
+            destination_address=destination_address,
+            estimated_fee_sol=fee
         )
 
-        fee = 0.000005
-        self._balances["SOL"] -= (amount_sol + fee)
-        self.guardrails.record_executed_trade(amount_sol)
+        new_sol_balance = self._balances["SOL"] - (amount_sol + fee)
+        if not math.isfinite(new_sol_balance):
+            raise RiskViolation("Non-finite resulting SOL balance after transfer.")
+
+        prev_balances = self._balances.copy()
+        self._balances["SOL"] = new_sol_balance
+        try:
+            self.guardrails.record_executed_trade(amount_sol)
+        except Exception:
+            self._balances = prev_balances
+            raise
 
         tx_signature = hashlib.sha256(
             f"{self.public_key}:{destination_address}:{amount_sol}:{time.time()}".encode()
@@ -179,33 +200,60 @@ class SolanaWalletManager:
         in_token = input_token.upper()
         out_token = output_token.upper()
 
+        if in_token not in self.TOKEN_PRICES_USD:
+            raise ValueError(f"Unsupported input token: {in_token}")
+        if out_token not in self.TOKEN_PRICES_USD:
+            raise ValueError(f"Unsupported output token: {out_token}")
+        if in_token == out_token:
+            raise ValueError(f"Invalid swap pair: input and output token must differ ({in_token}).")
+
+        if (
+            isinstance(input_amount, bool)
+            or not isinstance(input_amount, (int, float))
+            or not math.isfinite(input_amount)
+            or input_amount <= 0
+        ):
+            raise RiskViolation(f"Invalid swap input amount: {input_amount}. Must be finite and positive.")
+
         if in_token not in self._balances or self._balances[in_token] < input_amount:
             raise ValueError(f"Insufficient {in_token} balance. Available: {self._balances.get(in_token, 0)}")
 
-        # Convert input to SOL equivalent for guardrail checks if necessary
-        sol_equivalent = input_amount if in_token == "SOL" else (input_amount / 150.0 if in_token == "USDC" else 0.1)
+        # Consistent SOL-equivalent valuation for single-trade and rolling 24h volume guardrails
+        usd_value = input_amount * self.TOKEN_PRICES_USD[in_token]
+        sol_equivalent = usd_value / self.TOKEN_PRICES_USD["SOL"]
+        if not math.isfinite(usd_value) or not math.isfinite(sol_equivalent):
+            raise RiskViolation(f"Non-finite swap valuation for {input_amount} {in_token}.")
 
+        fee_sol = self.SWAP_FEE_SOL
+        sol_debit_amount = input_amount if in_token == "SOL" else 0.0
         current_sol = self.get_balance("SOL")
         self.guardrails.validate_transaction(
             current_balance_sol=current_sol,
-            trade_amount_sol=sol_equivalent if in_token == "SOL" else 0.000005,
-            expected_slippage_bps=slippage_bps
+            trade_amount_sol=sol_equivalent,
+            expected_slippage_bps=slippage_bps,
+            sol_debit_amount=sol_debit_amount,
+            estimated_fee_sol=fee_sol
         )
 
-        # Mock rate engine: 1 SOL = 180 USDC, 1 SOL = 6,000,000 BONK
-        prices = {"SOL": 180.0, "USDC": 1.0, "BONK": 0.00003}
-        usd_value = input_amount * prices[in_token]
-        output_amount = (usd_value / prices[out_token]) * (1.0 - (slippage_bps / 10000.0))
+        output_amount = (usd_value / self.TOKEN_PRICES_USD[out_token]) * (1.0 - (slippage_bps / 10000.0))
+        if not math.isfinite(output_amount):
+            raise RiskViolation(f"Non-finite swap output amount for {input_amount} {in_token} -> {out_token}.")
 
-        # Atomic state update
-        self._balances[in_token] -= input_amount
-        self._balances[out_token] = self._balances.get(out_token, 0.0) + output_amount
-        
-        fee_sol = 0.00001
-        self._balances["SOL"] -= fee_sol
+        new_balances = self._balances.copy()
+        new_balances[in_token] -= input_amount
+        new_balances[out_token] = new_balances.get(out_token, 0.0) + output_amount
+        new_balances["SOL"] -= fee_sol
+        if not all(math.isfinite(v) for v in (new_balances[in_token], new_balances[out_token], new_balances["SOL"])):
+            raise RiskViolation(f"Non-finite resulting balance for {input_amount} {in_token} -> {out_token}.")
 
-        if in_token == "SOL":
-            self.guardrails.record_executed_trade(input_amount)
+        # Atomic state update: roll back balances if ledger recording fails
+        prev_balances = self._balances
+        self._balances = new_balances
+        try:
+            self.guardrails.record_executed_trade(sol_equivalent)
+        except Exception:
+            self._balances = prev_balances
+            raise
 
         tx_hash = hashlib.sha256(
             f"JUP4:{in_token}->{out_token}:{input_amount}->{output_amount}:{time.time()}".encode()

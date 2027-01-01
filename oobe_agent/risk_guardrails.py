@@ -1,3 +1,4 @@
+import math
 import time
 from typing import Dict, Any, List, Optional
 
@@ -28,6 +29,11 @@ class DailyVolumeLimitExceeded(RiskViolation):
 class SingleTradeLimitExceeded(RiskViolation):
     """Raised when single trade size exceeds maximum allowed percentage/amount."""
     pass
+
+
+def _is_finite_number(value: Any) -> bool:
+    """Returns True only for finite int/float values (excluding bool)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 class RiskGuardrailEngine:
@@ -74,17 +80,34 @@ class RiskGuardrailEngine:
         current_balance_sol: float,
         trade_amount_sol: float,
         destination_address: Optional[str] = None,
-        expected_slippage_bps: Optional[int] = None
+        expected_slippage_bps: Optional[int] = None,
+        sol_debit_amount: Optional[float] = None,
+        estimated_fee_sol: float = 0.0
     ) -> bool:
         """
         Validates all hard invariants before any on-chain execution.
         Raises specific RiskViolation subclass if any safety rule is violated.
+
+        trade_amount_sol is the trade notional (in SOL equivalent) checked against
+        single-trade and rolling 24h volume limits. When sol_debit_amount is
+        provided (e.g. 0.0 for non-SOL swaps), it is used instead of trade_amount_sol
+        for the SOL reserve-floor check alongside estimated_fee_sol.
         """
         if self.is_circuit_breaker_active:
             raise CircuitBreakerTriggered("CRITICAL: Circuit breaker active. All capital movements halted.")
 
-        if trade_amount_sol <= 0:
-            raise RiskViolation(f"Invalid trade amount: {trade_amount_sol} SOL. Must be positive.")
+        if not _is_finite_number(current_balance_sol) or current_balance_sol < 0:
+            raise RiskViolation(f"Invalid current SOL balance: {current_balance_sol}.")
+
+        if not _is_finite_number(trade_amount_sol) or trade_amount_sol <= 0:
+            raise RiskViolation(f"Invalid trade amount: {trade_amount_sol} SOL. Must be finite and positive.")
+
+        if not _is_finite_number(estimated_fee_sol) or estimated_fee_sol < 0:
+            raise RiskViolation(f"Invalid estimated fee: {estimated_fee_sol} SOL. Must be finite and non-negative.")
+
+        actual_sol_debit = trade_amount_sol if sol_debit_amount is None else sol_debit_amount
+        if not _is_finite_number(actual_sol_debit) or actual_sol_debit < 0:
+            raise RiskViolation(f"Invalid SOL debit amount: {actual_sol_debit} SOL. Must be finite and non-negative.")
 
         # 1. Single trade limit
         if trade_amount_sol > self.max_single_trade_sol:
@@ -92,8 +115,8 @@ class RiskGuardrailEngine:
                 f"Trade amount {trade_amount_sol:.4f} SOL exceeds single trade limit of {self.max_single_trade_sol:.4f} SOL"
             )
 
-        # 2. Reserve floor invariant
-        remaining_balance = current_balance_sol - trade_amount_sol
+        # 2. Reserve floor invariant (includes actual SOL debit and transaction fee)
+        remaining_balance = current_balance_sol - actual_sol_debit - estimated_fee_sol
         if remaining_balance < self.min_sol_reserve:
             raise ReserveFloorViolation(
                 f"Post-trade balance {remaining_balance:.4f} SOL violates reserve floor of {self.min_sol_reserve:.4f} SOL"
@@ -108,8 +131,14 @@ class RiskGuardrailEngine:
             if len(dest_clean) < 32 or len(dest_clean) > 44:
                 raise DrainerAddressDetected(f"Malformed destination address length: {len(dest_clean)}")
 
-        # 4. Slippage tolerance
+        # 4. Slippage tolerance (must be non-negative and within max bound)
         if expected_slippage_bps is not None:
+            if not _is_finite_number(expected_slippage_bps):
+                raise SlippageViolation(f"Invalid slippage value: {expected_slippage_bps}")
+            if expected_slippage_bps < 0:
+                raise SlippageViolation(
+                    f"Expected slippage {expected_slippage_bps} bps cannot be negative."
+                )
             if expected_slippage_bps > self.max_slippage_bps:
                 raise SlippageViolation(
                     f"Expected slippage {expected_slippage_bps} bps exceeds max tolerance of {self.max_slippage_bps} bps"
@@ -125,7 +154,9 @@ class RiskGuardrailEngine:
         return True
 
     def record_executed_trade(self, amount_sol: float) -> None:
-        """Appends trade to rolling 24h volume ledger."""
+        """Appends trade notional (in SOL equivalent) to rolling 24h volume ledger."""
+        if not _is_finite_number(amount_sol) or amount_sol <= 0:
+            raise RiskViolation(f"Invalid trade amount to record: {amount_sol} SOL. Must be finite and positive.")
         self._volume_history.append({
             "timestamp": time.time(),
             "amount_sol": amount_sol
